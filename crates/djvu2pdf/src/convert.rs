@@ -247,6 +247,7 @@ struct Shared<'a> {
     lines: Vec<Vec<Line>>,
     fonts: Option<TextFonts>,
     page_ids: HashMap<String, usize>,
+    page_titles: HashMap<String, usize>,
 }
 
 impl Shared<'_> {
@@ -410,19 +411,27 @@ impl Shared<'_> {
         Ok(())
     }
 
-    /// Resolve a DjVu URL to a 0-based page: `#12` (page number), `#+1`/`#-1`
-    /// (relative to `from`), or `#<page id>`.
+    /// Resolve a DjVu URL to a 0-based page: page ID, signed relative
+    /// offset, printed page title, then 1-based page number.
     fn target_page(&self, url: &str, from: usize) -> Option<usize> {
-        let t = url.strip_prefix('#')?;
-        let n = self.doc.page_count() as i64;
-        let p = if t.starts_with('+') || t.starts_with('-') {
-            from as i64 + t.parse::<i64>().ok()?
-        } else if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
-            t.parse::<i64>().ok()? - 1
-        } else {
-            *self.page_ids.get(t)? as i64
-        };
-        (0..n).contains(&p).then_some(p as usize)
+        let target = url.strip_prefix('#')?;
+        let in_range = |&page: &usize| page < self.doc.page_count();
+
+        if let Some(&page) = self.page_ids.get(target) {
+            return Some(page).filter(in_range);
+        }
+        if (target.starts_with('+') || target.starts_with('-'))
+            && let Ok(offset) = target.parse::<isize>()
+        {
+            return from.checked_add_signed(offset).filter(in_range);
+        }
+        if let Some(&page) = self.page_titles.get(target) {
+            return Some(page).filter(in_range);
+        }
+        if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
+            return target.parse::<usize>().ok()?.checked_sub(1).filter(in_range);
+        }
+        None
     }
 
     fn links(&self, page: &DjVuPage, n: usize) -> Vec<([i32; 4], Target)> {
@@ -545,14 +554,21 @@ pub fn convert_with_progress<W: Write>(
     }
     let fonts = (!chars.is_empty()).then(|| TextFonts::new(&chars));
 
-    let page_ids: HashMap<String, usize> = doc
+    let mut page_ids = HashMap::new();
+    let mut page_titles = HashMap::new();
+    for (i, entry) in doc
         .component_directory()
         .unwrap_or_default()
         .into_iter()
         .filter(|e| e.kind == 'P')
         .enumerate()
-        .map(|(i, e)| (e.id, i))
-        .collect();
+    {
+        if entry.title != entry.id {
+            // Match DjVu viewers by using the first occurrence of a title.
+            page_titles.entry(entry.title).or_insert(i);
+        }
+        page_ids.entry(entry.id).or_insert(i);
+    }
 
     let shared = Shared {
         doc: &doc,
@@ -563,6 +579,7 @@ pub fn convert_with_progress<W: Write>(
         lines,
         fonts,
         page_ids,
+        page_titles,
     };
 
     let mut pdf = PdfFile::new(out)?;
